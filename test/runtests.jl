@@ -137,3 +137,20 @@ end
     end
     @test connector_deformations(set)[1] ≈ -0.2
 end
+
+@testset "tension-only axial spring" begin
+    inputs = p4_inputs(PAF.Δ, PAF.F)
+    set = ConnectorSet([Connector((1, 2), (3, 4), inputs; axial_dofs = (5, 6), k_axial = 1000.0, k_axial_compression = 0.0)])
+    r = zeros(6); connector_residual!(r, set, [0, 0, 0, 0, 0, 0.01])
+    @test r[6] ≈ 10.0 && r[5] ≈ -10.0                         # node j pulled away: the spring resists
+    r = zeros(6); K = connector_residual_and_tangent!(r, set, [0, 0, 0, 0, 0, -0.01])
+    @test r[5] == 0 && r[6] == 0 && K[6, 6] == 0              # pushed together: nothing (contact's job)
+    set = ConnectorSet([Connector((1, 2), (3, 4), inputs; axial_dofs = (5, 6), k_axial = 1000.0)])
+    r = zeros(6); connector_residual!(r, set, [0, 0, 0, 0, 0, -0.01])
+    @test r[6] ≈ -10.0                                        # default: same stiffness both ways
+    set = ConnectorSet([Connector((1, 2), (3, 4), inputs; axial_dofs = (5, 6), k_axial = 1000.0, k_axial_compression = 0.0, axial_smoothing = 0.002)])
+    r = zeros(6); K = connector_residual_and_tangent!(r, set, [0, 0, 0, 0, 0, 0.001])
+    @test r[6] ≈ 1000 * 0.001^2 / 0.004 && K[6, 6] ≈ 500.0     # inside the smoothing length
+    r = zeros(6); K = connector_residual_and_tangent!(r, set, [0, 0, 0, 0, 0, 0.01])
+    @test r[6] ≈ 1000 * (0.01 - 0.001) && K[6, 6] ≈ 1000.0
+end

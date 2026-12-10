@@ -19,7 +19,7 @@
 # is the exact derivative. The two differ along c only.
 
 """
-    Connector(dofs_i, dofs_j, inputs; l0 = (0.0, 0.0), axial_dofs = (0, 0), k_axial = 0.0)
+    Connector(dofs_i, dofs_j, inputs; l0 = (0.0, 0.0), axial_dofs = (0, 0), k_axial = 0.0, k_axial_compression = k_axial)
 
 One fastener between node i and node j.
 
@@ -28,12 +28,18 @@ One fastener between node i and node j.
 * `l0`: initial in-plane offset of node j from node i.
 * `axial_dofs`, `k_axial`: optional linear spring along the fastener axis (the `Spring2`
   that accompanies each UEL in the Abaqus models), between one dof of each node.
+* `axial_smoothing`: elongation over which the tension stiffness grows from zero to `k_axial` (quadratic
+  force), to remove the kink of a tension-only spring. Default 0.
+* `k_axial_compression`: stiffness when the axial spring shortens (`u[j] - u[i] < 0`). Defaults to
+  `k_axial`; set it to 0 for a tension-only spring, where bearing is carried by contact instead.
 """
 mutable struct Connector
     dofs::NTuple{4, Int}
     l0::NTuple{2, Float64}
     axial_dofs::NTuple{2, Int}
     k_axial::Float64
+    k_axial_compression::Float64
+    axial_smoothing::Float64         # elongation over which the tension stiffness builds up (tension-only springs)
     p4::Pinching4State
     k0::Float64                      # initial stiffness of the backbone
     oriented::Bool                   # committed: has the spring direction been stored?
@@ -44,10 +50,10 @@ mutable struct Connector
     direction::NTuple{2, Float64}
 end
 
-function Connector(dofs_i, dofs_j, inputs::P4.Inputs; l0 = (0.0, 0.0), axial_dofs = (0, 0), k_axial::Real = 0.0)
+function Connector(dofs_i, dofs_j, inputs::P4.Inputs; l0 = (0.0, 0.0), axial_dofs = (0, 0), k_axial::Real = 0.0, k_axial_compression::Real = k_axial, axial_smoothing::Real = 0.0)
     return Connector(
         (dofs_i[1], dofs_i[2], dofs_j[1], dofs_j[2]), (Float64(l0[1]), Float64(l0[2])),
-        (axial_dofs[1], axial_dofs[2]), Float64(k_axial), Pinching4State(inputs),
+        (axial_dofs[1], axial_dofs[2]), Float64(k_axial), Float64(k_axial_compression), Float64(axial_smoothing), Pinching4State(inputs),
         inputs.stress1p / inputs.strain1p, false, (1 / sqrt(2), 1 / sqrt(2)), 0.0, 0.0, (0.0, 0.0),
     )
 end
@@ -125,12 +131,19 @@ function _assemble!(r, set::ConnectorSet, u::AbstractVector, I, J, V)
         end
         if c.k_axial != 0
             i, j = c.axial_dofs
-            fa = c.k_axial * (u[j] - u[i])
+            e = u[j] - u[i]; sm = c.axial_smoothing
+            if e < 0
+                ka = c.k_axial_compression; fa = ka * e
+            elseif e < sm                          # quadratic start of the tension branch (C1)
+                ka = c.k_axial * e / sm; fa = c.k_axial * e * e / (2 * sm)
+            else
+                ka = c.k_axial; fa = c.k_axial * (e - sm / 2)
+            end
             if r !== nothing
                 r[i] -= fa; r[j] += fa
             end
             if I !== nothing
-                append!(I, (i, j, i, j)); append!(J, (i, j, j, i)); append!(V, (c.k_axial, c.k_axial, -c.k_axial, -c.k_axial))
+                append!(I, (i, j, i, j)); append!(J, (i, j, j, i)); append!(V, (ka, ka, -ka, -ka))
             end
         end
     end
