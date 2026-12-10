@@ -1,0 +1,139 @@
+using Test, DingConnector, LinearAlgebra
+import Pinching4Model
+
+function p4_inputs(Δ, F; d = Float64[], damage = false)
+    r = (7.625445e-01, 7.665230e-02, 6.933533e-02)
+    g = damage ? (0.3, 0.2, 0.1, 0.1, 0.5) : (0.0, 0.0, 0.0, 0.0, 0.0)
+    return Pinching4Model.Inputs(
+        d, "energy", Δ..., (-).(Δ)..., F..., (-).(F)..., r..., r...,
+        g..., g..., g..., damage ? 10.0 : 0.0,
+    )
+end
+
+# the 22 ga X-HSN 24 pin and #12 sidelap screw of the Verco diaphragm models
+const PAF = (Δ = [0.0004951, 0.0961536, 0.1651276, 0.6699982], F = [776.850, 1942.126, 1553.701, 631.717])
+const SCREW = (Δ = [0.0069335, 0.1777538, 0.2383523, 0.5770474], F = [285.482, 713.704, 570.963, 142.741])
+
+# Pinching4Model.response (v0.1.0) stops with a MethodError after its first commit, so the
+# reference here is the backbone itself and the 1D state driven step by step.
+function drive(inputs, path; discard = false)
+    s = Pinching4State(inputs)
+    f = Float64[]
+    for x in path
+        discard && trial!(s, 2x + 0.01)          # a discarded trial must leave no trace
+        F, _ = trial!(s, x)
+        commit!(s)
+        push!(f, F)
+    end
+    return f
+end
+interp(Δ, F, x) = (xs = [0.0; Δ]; fs = [0.0; F]; i = clamp(searchsortedlast(xs, x), 1, 4); fs[i] + (fs[i + 1] - fs[i]) * (x - xs[i]) / (xs[i + 1] - xs[i]))
+
+@testset "Pinching4State: monotonic path, trials and cycles" begin
+    for fst in (PAF, SCREW)
+        inputs = p4_inputs(fst.Δ, fst.F)
+        up = collect(range(0, fst.Δ[4]; length = 400))
+        f = drive(inputs, up)
+        @test f ≈ [interp(fst.Δ, fst.F, x) for x in up] rtol = 1.0e-10        # follows the backbone
+        @test drive(inputs, up; discard = true) ≈ f
+        @test drive(inputs, -up) ≈ -f                                          # symmetric backbone
+        # a cycle: unloading is not along the backbone, reloading reaches the negative peak
+        path = vcat(range(0, 1.2fst.Δ[2]; length = 100), range(1.2fst.Δ[2], -fst.Δ[2]; length = 200))
+        g = drive(inputs, path)
+        @test g ≈ drive(inputs, path; discard = true)
+        @test g[150] < interp(fst.Δ, fst.F, path[150])                         # pinched unloading
+        @test minimum(g) < -0.7 * fst.F[2]
+        # with damage the cyclic envelope drops
+        gd = drive(p4_inputs(fst.Δ, fst.F; damage = true), path)
+        @test minimum(gd) > minimum(g)
+    end
+end
+
+@testset "backbone and tangent" begin
+    inputs = p4_inputs(PAF.Δ, PAF.F)
+    @test backbone(inputs, PAF.Δ) ≈ PAF.F
+    @test backbone(inputs, [0.5 * PAF.Δ[1]]) ≈ [0.5 * PAF.F[1]]
+    for x in (0.0003, 0.05, 0.13, 0.4)        # tangent = slope of the backbone segment
+        s = Pinching4State(inputs)
+        F, k = trial!(s, x)
+        h = 1.0e-7
+        @test k ≈ (first(trial!(s, x + h)) - first(trial!(s, x - h))) / 2h rtol = 1.0e-5
+    end
+end
+
+@testset "radial spring" begin
+    inputs = p4_inputs(PAF.Δ, PAF.F)
+    set = ConnectorSet([Connector((1, 2), (3, 4), inputs; axial_dofs = (5, 6), k_axial = 1000.0)])
+    u = zeros(6)
+    # undeformed: isotropic initial stiffness
+    r = zeros(6); K = Matrix(connector_residual_and_tangent!(r, set, u))
+    k0 = PAF.F[1] / PAF.Δ[1]
+    @test norm(r) == 0
+    @test K[3:4, 3:4] ≈ k0 * I && K[1:2, 3:4] ≈ -k0 * I
+    @test K[5:6, 5:6] ≈ [1000 -1000; -1000 1000]
+    # the force follows the backbone in every direction, along the relative displacement
+    for θ in (0.0, 0.7, 2.0, 3.5, 5.5), δ in (0.0002, 0.05, 0.09, 0.3)       # away from the backbone corners
+        c = Connector((1, 2), (3, 4), inputs)
+        s1 = ConnectorSet([c])
+        u = [0.01, -0.02, 0.01 + δ * cos(θ), -0.02 + δ * sin(θ)]
+        r = connector_residual!(zeros(4), s1, u)
+        F = backbone(inputs, [δ])[1]
+        @test r[3:4] ≈ F .* [cos(θ), sin(θ)]
+        @test r[1:2] ≈ -r[3:4]
+        @test connector_deformations(s1) ≈ [δ] && connector_forces(s1) ≈ [F]
+        # consistent tangent
+        r0 = zeros(4); K = Matrix(connector_residual_and_tangent!(r0, s1, u))
+        h = 1.0e-8
+        Kfd = hcat([(connector_residual!(zeros(4), s1, u + h * e) - connector_residual!(zeros(4), s1, u - h * e)) / 2h for e in eachcol(Matrix(1.0I, 4, 4))]...)
+        @test K ≈ Kfd rtol = 1.0e-5
+    end
+end
+
+@testset "load reversal uses the negative branch" begin
+    inputs = p4_inputs(SCREW.Δ, SCREW.F)
+    path = vcat(range(0, 0.3; length = 61), range(0.3, -0.3; length = 121), range(-0.3, 0.1; length = 81))
+    ref = drive(inputs, path)            # the 1D spring along the same path
+    dir = [cos(0.4), sin(0.4)]
+    set = ConnectorSet([Connector((1, 2), (3, 4), inputs)])
+    fx = Float64[]
+    for s in path
+        u = vcat(zeros(2), s .* dir)
+        r = connector_residual!(zeros(4), set, u)
+        commit_connectors!(set, u)
+        push!(fx, dot(r[3:4], dir))
+        @test abs(r[3] * dir[2] - r[4] * dir[1]) < 1.0e-9       # force stays on the line of action
+    end
+    @test fx ≈ ref atol = 1.0e-8
+    @test minimum(ref) < -0.7 * SCREW.F[2]                      # the negative branch was loaded
+end
+
+@testset "tracked orientation" begin
+    # a tiny first slip along x (clamping noise), then a monotonic slip that turns to y
+    inputs = p4_inputs(PAF.Δ, PAF.F)
+    function run(track)
+        set = ConnectorSet([Connector((1, 2), (3, 4), inputs)])
+        u = [0.0, 0.0, 1.0e-6, 0.0]
+        connector_residual!(zeros(4), set, u); commit_connectors!(set, u; track)
+        F = Float64[]; δ = Float64[]
+        for a in range(0.02, 0.4; length = 96)
+            θ = min(a / 0.1, 1.0) * 100 * π / 180          # direction swings 100° from the first one
+            u = [0.0, 0.0, a * cos(θ), a * sin(θ)]
+            r = connector_residual!(zeros(4), set, u); commit_connectors!(set, u; track)
+            push!(F, hypot(r[3], r[4])); push!(δ, connector_deformations(set)[1])
+        end
+        return F, δ
+    end
+    F, δ = run(true)
+    @test all(>(0), δ)                                       # no sign change: the slip never reverses
+    @test F ≈ [interp(PAF.Δ, PAF.F, a) for a in range(0.02, 0.4; length = 96)] rtol = 1.0e-8
+    _, δu = run(false)
+    @test any(<(0), δu)                                      # the UEL rule flips once the slip passes 90°
+
+    # a true reversal still goes to the negative branch when tracking
+    set = ConnectorSet([Connector((1, 2), (3, 4), inputs)])
+    for s in vcat(range(0.01, 0.2; length = 20), range(0.19, -0.2; length = 40))
+        u = [0.0, 0.0, 0.6s, 0.8s]
+        connector_residual!(zeros(4), set, u); commit_connectors!(set, u; track = true)
+    end
+    @test connector_deformations(set)[1] ≈ -0.2
+end
