@@ -151,6 +151,120 @@ end
     set = ConnectorSet([Connector((1, 2), (3, 4), inputs; axial_dofs = (5, 6), k_axial = 1000.0, k_axial_compression = 0.0, axial_smoothing = 0.002)])
     r = zeros(6); K = connector_residual_and_tangent!(r, set, [0, 0, 0, 0, 0, 0.001])
     @test r[6] ≈ 1000 * 0.001^2 / 0.004 && K[6, 6] ≈ 500.0     # inside the smoothing length
+    @test connector_residual_and_tangent!(zeros(6), set, zeros(6))[6, 6] ≈ 1.0     # tangent floor at zero elongation
     r = zeros(6); K = connector_residual_and_tangent!(r, set, [0, 0, 0, 0, 0, 0.01])
     @test r[6] ≈ 1000 * (0.01 - 0.001) && K[6, 6] ≈ 1000.0
+end
+
+using Ferrite, SparseArrays
+
+@testset "Ferrite extension" begin
+    grid = generate_grid(Quadrilateral, (2, 1))
+    dh = DofHandler(grid); add!(dh, :u, Lagrange{RefQuadrilateral, 1}()^2); close!(dh)
+    nd = node_dofs(dh, :u)
+    @test size(nd) == (2, getnnodes(grid)) && sort(vec(nd)) == 1:ndofs(dh)
+    cell = first(CellIterator(dh)); n1 = Ferrite.getnodes(cell)[1]
+    @test nd[:, n1] == celldofs(cell)[1:2]
+    # a fastener between two nodes that share no element
+    xs = [n.x[1] for n in grid.nodes]; i = argmin(xs); j = argmax(xs)
+    inputs = p4_inputs(PAF.Δ, PAF.F)
+    c = Connector(nd, i, j, inputs)
+    @test c.dofs == (nd[1, i], nd[2, i], nd[1, j], nd[2, j]) && c.axial_dofs == (0, 0)
+    @test Connector(nd, i, j, inputs; plane = (2, 1), axis = 1, k_axial = 10.0).axial_dofs == (nd[1, i], nd[1, j])
+    set = ConnectorSet([c])
+    sp = init_sparsity_pattern(dh); add_sparsity_entries!(sp, dh); add_connector_entries!(sp, set)
+    K = allocate_matrix(sp)
+    u = zeros(ndofs(dh)); u[nd[1, j]] = 0.01
+    r = zeros(ndofs(dh)); connector_residual_and_tangent!(K, r, set, u)
+    r2 = zeros(ndofs(dh)); K2 = connector_residual_and_tangent!(r2, set, u)
+    @test r ≈ r2 && K ≈ K2 && K[nd[1, i], nd[1, j]] != 0
+    @test_throws ArgumentError connector_residual_and_tangent!(allocate_matrix(dh), zeros(ndofs(dh)), set, u)
+end
+
+
+@testset "a discarded trial that reverses the spring leaves no trace (damage active)" begin
+    inputs = p4_inputs(PAF.Δ, PAF.F; damage = true)
+    amps = [0.02, 0.06, 0.12, 0.25]
+    tp = [0.0; reduce(vcat, [[a, -a] for a in amps]); 0.0]
+    path = reduce(vcat, [collect(range(tp[i], tp[i + 1]; length = 201))[2:end] for i in 1:(length(tp) - 1)])
+    function run(probe)
+        s = Pinching4State(inputs); f = Float64[]
+        for x in path
+            probe && (trial!(s, 0.0); trial!(s, -x); trial!(s, 3x))      # trials of iterations that are thrown away
+            push!(f, trial!(s, x)[1]); commit!(s)
+        end
+        return f
+    end
+    @test run(true) ≈ run(false) rtol = 1.0e-12
+end
+
+@testset "cyclic form" begin
+    inputs = p4_inputs(PAF.Δ, PAF.F; damage = true)
+    function drive2(path; cyclic = true)
+        c = Connector((1, 2), (3, 4), inputs); set = ConnectorSet([c]; cyclic); u = zeros(4); f = NTuple{2, Float64}[]; Ks = NTuple{4, Float64}[]
+        for (sx, sy) in path
+            u[3] = sx; u[4] = sy
+            r = zeros(4); K = connector_residual_and_tangent!(r, set, u)
+            push!(f, (r[3], r[4])); push!(Ks, (K[3, 3], K[3, 4], K[4, 3], K[4, 4]))
+            commit_connectors!(set, u; track = !cyclic)
+        end
+        return f, Ks
+    end
+    seg(tp, n = 300) = reduce(vcat, [collect(range(tp[i], tp[i + 1]; length = n + 1))[2:end] for i in 1:(length(tp) - 1)])
+    amps = [0.003, 0.02, 0.06, 0.12, 0.3]
+    x = seg([0.0; reduce(vcat, [[a, -a, a, -a] for a in amps]); 0.0])
+    Fu = drive(inputs, x)
+    for α in (0.0, 30.0, 77.0, 90.0, 200.0)                     # cyclic slip on a straight line: the uniaxial response
+        f, = drive2([(s * cosd(α), s * sind(α)) for s in x])
+        @test [q[1] * cosd(α) + q[2] * sind(α) for q in f] ≈ Fu atol = 1.0e-8
+        @test maximum(abs(-q[1] * sind(α) + q[2] * cosd(α)) for q in f) < 1.0e-8
+    end
+    xm = collect(range(0, PAF.Δ[4]; length = 800))                # monotonic: the radial spring
+    for α in (0.0, 45.0)
+        p = [(s * cosd(α), s * sind(α)) for s in xm]
+        fh, = drive2(p); fr, = drive2(p; cyclic = false)
+        @test maximum(hypot(fh[i][1] - fr[i][1], fh[i][2] - fr[i][2]) for i in eachindex(p)) < 1.0e-8
+    end
+    for s0 in (0.005, 0.03), β in (15.0, 45.0, 90.0)             # a slip that turns after yield keeps the radial strength
+        p = [[(s, 0.0) for s in range(0, s0; length = 101)]; [(s0 + s * cosd(β), s * sind(β)) for s in range(0, 0.3; length = 1201)[2:end]]]
+        fh, = drive2(p); fr, = drive2(p; cyclic = false)
+        @test maximum(hypot(q...) for q in fh) ≈ maximum(hypot(q...) for q in fr) rtol = 2.0e-3
+    end
+    # after yield and cycling: no force jump on paths that circle or just miss zero slip, and a positive definite tangent
+    pre = [(s, 0.3s) for s in seg([0.0, 0.05, -0.05, 0.02])]
+    k0 = PAF.F[1] / PAF.Δ[1]
+    for path in ([(0.02 * cosd(a), 0.02 * sind(a) + 0.006 * cosd(a)) for a in 0:0.01:720],
+                 reduce(vcat, [[(xx, 0.006 + 1.0e-5 * (-1)^k) for xx in (iseven(k) ? range(0.02, -0.02; length = 20001) : range(-0.02, 0.02; length = 20001))] for k in 0:3]))
+        f, Ks = drive2([pre; path]); n = length(path); f = f[(end - n + 1):end]; Ks = Ks[(end - n + 1):end]
+        jump = maximum(hypot(f[i][1] - f[i - 1][1], f[i][2] - f[i - 1][2]) / (k0 * hypot(path[i][1] - path[i - 1][1], path[i][2] - path[i - 1][2])) for i in 2:n)
+        @test jump < 1.5
+        @test all(K -> K[1] > 0 && K[1] * K[4] - K[2] * K[3] > 0 && K[2] == K[3], Ks[1:50:end])
+    end
+    # consistent tangent
+    c = Connector((1, 2), (3, 4), inputs); set = ConnectorSet([c]; cyclic = true); u = zeros(4)
+    for (sx, sy) in pre; u[3] = sx; u[4] = sy; commit_connectors!(set, u); end
+    for (sx, sy) in ((0.021, 0.004), (0.015, 0.009), (0.0193, 0.0061))
+        u[3] = sx; u[4] = sy; r = zeros(4); K = connector_residual_and_tangent!(r, set, u); h = 1.0e-9
+        for (col, d) in ((3, 3), (4, 4))
+            up = copy(u); up[d] += h; um = copy(u); um[d] -= h; rp = zeros(4); rm = zeros(4)
+            connector_residual!(rp, set, up); connector_residual!(rm, set, um)
+            @test (rp[3:4] .- rm[3:4]) ./ 2h ≈ [K[3, col], K[4, col]] rtol = 1.0e-5 atol = 1.0e-3 * k0
+        end
+    end
+    @test size(connector_cyclic_state(set)) == (1, 6)
+end
+
+@testset "cyclic form: the force at the start of an increment is the force at the end of the last one" begin
+    inputs = p4_inputs(PAF.Δ, PAF.F; damage = true)
+    c = Connector((1, 2), (3, 4), inputs); set = ConnectorSet([c]; cyclic = true); u = zeros(4); worst = 0.0
+    seg(tp, n = 300) = reduce(vcat, [collect(range(tp[i], tp[i + 1]; length = n + 1))[2:end] for i in 1:(length(tp) - 1)])
+    # yield, unload, then wander within 3 zero_slip of zero slip, off the line, and out again
+    path = [[(s, 0.2s) for s in seg([0.0, 0.03, 0.001])]; [(0.001 * cosd(a), 0.0002 + 0.0012 * sind(a)) for a in 0:2:1080]; [(-s, 0.0002 + 0.3s) for s in seg([0.0, 0.02])]]
+    for (sx, sy) in path
+        u[3] = sx; u[4] = sy
+        r = zeros(4); connector_residual!(r, set, u); commit_connectors!(set, u)
+        r2 = zeros(4); connector_residual!(r2, set, u)                     # same displacements, after the commit
+        hypot(sx, sy) <= 3 * 5.0e-4 && (worst = max(worst, hypot(r2[3] - r[3], r2[4] - r[4])))
+    end
+    @test worst < 1.0e-3                    # lb; was tens of lb with a stiffness that followed the committed state
 end

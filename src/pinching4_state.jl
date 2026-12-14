@@ -71,6 +71,20 @@ mutable struct Pinching4State
     state4Stress::Vector{Real}
     envlpPosDamgdStress::Vector{Real}
     envlpNegDamgdStress::Vector{Real}
+    # the work variables as they were at the last commit. A trial starts from these, so that a trial that is not
+    # committed (an earlier Newton iteration, a probe) leaves no trace: without it, a discarded trial that reverses
+    # the spring leaves its damaged envelope and its unloading and reloading paths behind for the next trial.
+    Cwork::Any
+end
+
+const _WORK = (:gammaKUsed, :gammaFUsed, :kElasticPosDamgd, :kElasticNegDamgd, :uMaxDamgd, :uMinDamgd, :kunload, :elasticStrainEnergy,
+    :dstrain, :Ttangent, :state3Strain, :state3Stress, :state4Strain, :state4Stress, :envlpPosDamgdStress, :envlpNegDamgdStress)
+_save_work!(s) = (s.Cwork = map(f -> (v = getfield(s, f); v isa Vector ? copy(v) : v), _WORK); s)
+function _restore_work!(s)
+    for (f, v) in zip(_WORK, s.Cwork)
+        setfield!(s, f, v isa Vector ? copy(v) : v)
+    end
+    return s
 end
 
 function Pinching4State(inputs::P4.Inputs)
@@ -80,14 +94,15 @@ function Pinching4State(inputs::P4.Inputs)
         Ttangent, dstrain, gKU, gFU, kpd, knd, uMax, uMin =
         P4.revertToStart(eps_p, sig_p, eps_n, sig_n, kp, kn)
     z6() = Real[0.0 for _ in 1:6]
-    return Pinching4State(
+    return _save_work!(Pinching4State(
         inputs, inputs.dmgtype == "energy" ? 0 : 1,
         eps_p, sig_p, eps_n, sig_n, kp, kn, ecap,
         Cstate, Cstrain, Cstress, CstrainRate, lowCe, lowCs, hghCe, hghCs, Cmin, Cmax, Cenergy, CgK, CgD, CgF, CnCycle,
         0, 0.0, 0.0, 0.0, Ttangent, dstrain, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
         gKU, gFU, kpd, knd, uMax, uMin, 0.0, 0.0,
         z6(), z6(), z6(), z6(), Real[x for x in sig_p], Real[x for x in sig_n],   # damaged envelope = envelope (OpenSees revertToStart)
-    )
+        nothing,
+    ))
 end
 
 """
@@ -96,6 +111,7 @@ end
 Force and tangent stiffness at a trial deformation, starting from the committed state.
 """
 function trial!(s::Pinching4State, strain::Real)
+    _restore_work!(s)
     s.Tstate, s.TstrainRate, s.lowTstateStrain, s.lowTstateStress, s.hghTstateStrain, s.hghTstateStress,
         s.TminStrainDmnd, s.TmaxStrainDmnd, s.Tenergy, s.Tstrain, s.Tstress, s.TgammaD, s.TgammaK, s.TgammaF, s.TnCycle =
         P4.revertToLastCommit(
@@ -139,6 +155,7 @@ function commit!(s::Pinching4State)
         s.TgammaK, s.TgammaD, s.TgammaF, s.kElasticPos, s.kElasticNeg, s.gammaKUsed, s.gammaFUsed,
         s.envlpPosStress, s.envlpNegStress, s.TnCycle
     )
+    _save_work!(s)
     return s
 end
 
