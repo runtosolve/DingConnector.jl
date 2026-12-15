@@ -238,7 +238,7 @@ end
         f, Ks = drive2([pre; path]); n = length(path); f = f[(end - n + 1):end]; Ks = Ks[(end - n + 1):end]
         jump = maximum(hypot(f[i][1] - f[i - 1][1], f[i][2] - f[i - 1][2]) / (k0 * hypot(path[i][1] - path[i - 1][1], path[i][2] - path[i - 1][2])) for i in 2:n)
         @test jump < 1.5
-        @test all(K -> K[1] > 0 && K[1] * K[4] - K[2] * K[3] > 0 && K[2] == K[3], Ks[1:50:end])
+        @test all(K -> K[1] > 0 && K[1] * K[4] - ((K[2] + K[3]) / 2)^2 > 0, Ks[1:50:end])       # the symmetric part (a fading carried force adds a small unsymmetric part)
     end
     # consistent tangent
     c = Connector((1, 2), (3, 4), inputs); set = ConnectorSet([c]; cyclic = true); u = zeros(4)
@@ -288,4 +288,31 @@ end
         u[3] = s * cosd(40); u[4] = s * sind(40); r = zeros(4); connector_residual!(r, set2, u); push!(g, r[3] * cosd(40) + r[4] * sind(40)); commit_connectors!(set2, u)
     end
     @test g ≈ drive(inputs, x) atol = 1.0e-8
+end
+
+@testset "cyclic form: no force jump at a commit, on any path" begin
+    inputs = p4_inputs(PAF.Δ, PAF.F; damage = true); k0 = PAF.F[1] / PAF.Δ[1]
+    c = Connector((1, 2), (3, 4), inputs); set = ConnectorSet([c]; cyclic = true); u = zeros(4)
+    seg(tp, n) = reduce(vcat, [[(tp[i][1] + (tp[i + 1][1] - tp[i][1]) * t, tp[i][2] + (tp[i + 1][2] - tp[i][2]) * t) for t in range(0, 1; length = n + 1)[2:end]] for i in 1:(length(tp) - 1)])
+    # yield, come back to near zero slip, leave sideways in coarse steps, turn sharply, reverse, cross zero off the line
+    path = seg([(0.0, 0.0), (0.04, 0.0), (0.0004, 0.0002), (0.0004, 0.004), (0.02, 0.004), (0.02, -0.03), (-0.05, 0.01), (0.001, 0.0012), (-0.001, -0.02), (0.08, 0.0)], 23)
+    worst = 0.0; fmax = 0.0
+    for (sx, sy) in path
+        u[3] = sx; u[4] = sy
+        r = zeros(4); connector_residual!(r, set, u); commit_connectors!(set, u)
+        r2 = zeros(4); connector_residual!(r2, set, u)
+        worst = max(worst, hypot(r2[3] - r[3], r2[4] - r[4])); fmax = max(fmax, hypot(r[3], r[4]))
+    end
+    @test worst < 1.0e-8
+    @test fmax < 1.25 * PAF.F[2]                  # the force stays near the backbone
+    # the tangent is consistent where a carried force is fading
+    g = hypot(c.p4t.Tstrain, c.p4t.Tstress); h = 1.0e-9
+    for (ox, oy) in ((2.0e-4, 1.0e-4), (-1.0e-3, 2.0e-3), (0.0, 0.0))
+        v = copy(u); v[3] += ox; v[4] += oy; r = zeros(4); K = connector_residual_and_tangent!(r, set, v)
+        for d in (3, 4)
+            vp = copy(v); vp[d] += h; vm = copy(v); vm[d] -= h; rp = zeros(4); rm = zeros(4)
+            connector_residual!(rp, set, vp); connector_residual!(rm, set, vm)
+            @test (rp[3:4] .- rm[3:4]) ./ 2h ≈ [K[3, d], K[4, d]] rtol = 1.0e-4 atol = 1.0e-3 * k0
+        end
+    end
 end

@@ -1,6 +1,6 @@
 name = "DingConnector"
 uuid = "efeb18ab-6a4a-4e13-92f7-f91726d62be2"
-version = "0.3.0"
+version = "0.3.1"
 authors = ["Cris Moen <cris.moen@runtosolve.com>"]
 
 [deps]

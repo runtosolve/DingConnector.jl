@@ -126,22 +126,34 @@ function _evaluate!(c::Connector, u::AbstractVector, floor::Float64 = 0.0, η::F
     if pair && c.oriented && c.l0 == (0.0, 0.0)
         # Radial spring for cyclic loading, with its axis fixed during an increment. The Pinching4 spring acts on the
         # line l of the slip at the last commit: deformation δ = l·s (signed), force F(δ) l. Across the line an elastic
-        # spring of stiffness kt = |F|/|δ| of the state at the commit that last turned the line (the transverse stiffness
+        # spring of stiffness kt = |F|/|δ| of the state at the last commit (the transverse stiffness
         # of a radial spring, taken positive; between 1% and 100% of the initial stiffness) carries the slip that leaves it.
         # At every commit with |s| > 3ε the line is turned onto the slip (keeping its sense), so
         # - monotonic slip on any path: the radial spring, with the direction one increment behind;
         # - cyclic slip on a straight line: the uniaxial Pinching4 response, exactly;
         # - near zero slip the line stays where it was: no direction is taken from a vanishing slip;
-        # - within an increment the force is a smooth function of the slip with a positive definite tangent.
+        # - within an increment the force is a smooth function of the slip; the tangent is consistent, and unsymmetric
+        #   only by the fading carried force (its symmetric part is positive definite wherever the Pinching4 tangent is).
         lx, ly = c.line
         δ = lx * dx + ly * dy; τ = -ly * dx + lx * dy
         F, k = trial!(c.p4, δ); floor > 0 && (k = max(k, floor * c.k0))
-        kt = c.orient[1]                       # set at the commit that last turned the line
+        kt = c.orient[1]                       # set at the last commit
         T = kt * τ
         fx = F * lx - T * ly; fy = F * ly + T * lx
+        # carried force g: what the commit took away when it turned the line and reset the transverse stiffness, so that the
+        # force at the start of an increment is the force at the end of the last one. It fades as the slip moves away from
+        # the slip e it was committed at, with weight (1 - (|s - e| / 10ε)²)², which is smooth at both ends.
+        kxx = k * lx * lx + kt * ly * ly; kxy = (k - kt) * lx * ly; kyx = kxy; kyy = k * ly * ly + kt * lx * lx
+        ex = dx - c.p4t.Cstrain; ey = dy - c.p4t.Cstress; L2 = max(10 * ℓ, 1.0e-12)^2
+        q = 1.0 - (ex * ex + ey * ey) / L2
+        if q > 0
+            gx = c.p4t.Tstrain; gy = c.p4t.Tstress; a = -4.0 * q / L2
+            fx += q * q * gx; fy += q * q * gy
+            kxx += gx * a * ex; kxy += gx * a * ey; kyx += gy * a * ex; kyy += gy * a * ey
+        end
         fn = hypot(fx, fy); sg = δ < 0 ? -1.0 : 1.0
         c.deformation = δ; c.force = sg * fn; c.direction = fn > 0 ? (sg * fx / fn, sg * fy / fn) : (lx, ly)     # force on node j = force × direction
-        return (fx, fy), (k * lx * lx + kt * ly * ly, (k - kt) * lx * ly, (k - kt) * lx * ly, k * ly * ly + kt * lx * lx)
+        return (fx, fy), (kxx, kxy, kyx, kyy)
     end
     lx = c.l0[1] + dx; ly = c.l0[2] + dy
     len = hypot(lx, ly)
@@ -282,25 +294,33 @@ gradually away from the direction it happened to have when it first deformed. Th
 (`track = false`) flips the sign, and with it the force, as soon as the slip is more than 90°
 from that first direction, which in a model with a clamping step is set by noise.
 """
-# Stiffness across the line of a spring in the cyclic form: |F/δ| of the committed state, the transverse stiffness of a
-# radial spring taken positive, between 1% and 100% of the initial stiffness. It is kept in `orient[1]` (the cyclic form
-# has no other use for `orient`) and changes only when the line is turned: within 3 zero_slip of zero slip, where the
-# line stays and a slip across it can persist from one increment to the next, it stays too, so that the force of the
-# spring at the start of an increment is the force at the end of the last one.
-_kt(c::Connector) = clamp(abs(c.p4.Cstress) / max(abs(c.p4.Cstrain), 1.0e-12), 0.01 * c.k0, c.k0)
+# Cyclic form, at a commit, after the line has been set: the stiffness across the line becomes |F| / max(|δ|, 3ε) of the
+# committed state (the transverse stiffness of a radial spring, taken positive, and bounded near zero slip so that a slip
+# across the line there builds no more than the force the spring carries; between 1% and 100% of the initial stiffness),
+# and the difference between the force the spring had and the force its new line and stiffness give at the same slip
+# is carried (see `_evaluate!`). The carried force and the slip it belongs to are kept in the spare state `p4t`.
+function _carry!(c::Connector, set::ConnectorSet, u::AbstractVector, fc)
+    dx = u[c.dofs[3]] - u[c.dofs[1]]; dy = u[c.dofs[4]] - u[c.dofs[2]]
+    c.orient = (clamp(abs(c.p4.Cstress) / max(abs(c.p4.Cstrain), 3 * set.sign_length, 1.0e-12), 0.01 * c.k0, c.k0), 0.0)
+    c.p4t.Cstrain = dx; c.p4t.Cstress = dy; c.p4t.Tstrain = 0.0; c.p4t.Tstress = 0.0
+    fn, _ = _evaluate!(c, u, 0.0, set.sign_smoothing, set.sign_length, set.pair)
+    c.p4t.Tstrain = fc[1] - fn[1]; c.p4t.Tstress = fc[2] - fn[2]
+    _evaluate!(c, u, 0.0, set.sign_smoothing, set.sign_length, set.pair)        # recorded deformation, force and direction
+    return c
+end
 
 function commit_connectors!(set::ConnectorSet, u::AbstractVector; track::Bool = false)
     for c in set.connectors
         prev = c.p4.Cstrain
-        _evaluate!(c, u, 0.0, set.sign_smoothing, set.sign_length, set.pair)
+        fc, _ = _evaluate!(c, u, 0.0, set.sign_smoothing, set.sign_length, set.pair)
         commit!(c.p4)
         if set.pair && c.oriented && c.l0 == (0.0, 0.0)
             dx = u[c.dofs[3]] - u[c.dofs[1]]; dy = u[c.dofs[4]] - u[c.dofs[2]]; r = hypot(dx, dy)
             if r > 3 * set.sign_length && r > 0          # turn the line onto the slip, keeping its sense
                 sg = dx * c.line[1] + dy * c.line[2] < 0 ? -1.0 : 1.0
                 c.line = (sg * dx / r, sg * dy / r)
-                c.orient = (_kt(c), 0.0)
             end
+            _carry!(c, set, u, fc)
             continue
         end
         # in the cyclic form the spring stays a plain radial spring while it loads on the first branch of its backbone
@@ -311,8 +331,8 @@ function commit_connectors!(set::ConnectorSet, u::AbstractVector; track::Bool = 
         if cyc ? (abs(c.deformation) > c.p4.inputs.strain1p || (!c.oriented && c.deformation < prev && prev > set.orient_tol)) : abs(c.deformation) > set.orient_tol
             if !c.oriented
                 c.orient = c.direction; c.line = c.direction
-                (set.pair && c.l0 == (0.0, 0.0)) && (c.orient = (_kt(c), 0.0))
                 c.oriented = true
+                cyc && _carry!(c, set, u, fc)
             elseif track && c.l0 == (0.0, 0.0)
                 s = c.deformation < 0 ? -1.0 : 1.0
                 c.orient = (s * c.direction[1], s * c.direction[2])

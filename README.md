@@ -30,8 +30,10 @@ loads on the first branch of its backbone, and from its first commit past the fi
 unloading, it acts on the line of its slip: Pinching4 along
 the line, an elastic spring across it. The line is held during an increment and turned onto the slip at each commit
 (not within `3 zero_slip` of zero slip). Monotonic slip on any path gives the radial spring, cyclic slip on a straight
-line gives the uniaxial Pinching4 response exactly, and the tangent is positive definite wherever the Pinching4
-tangent is. `connector_cyclic_state(set)` returns the deformation and force of each spring for output.
+line gives the uniaxial Pinching4 response exactly. Turning the line changes the force a little, so the difference is
+carried over the commit and faded out smoothly within `10 zero_slip` of the committed slip: the force at the start of
+an increment is the force at the end of the last one. While that carried force fades the tangent is slightly
+unsymmetric (use an unsymmetric solver); its symmetric part is positive definite wherever the Pinching4 tangent is. `connector_cyclic_state(set)` returns the deformation and force of each spring for output.
 
 `trial!` of a `Pinching4State` starts from the committed state, work variables included, so trials that are not
 committed (earlier Newton iterations, probes) leave no trace when the damage parameters are active.
