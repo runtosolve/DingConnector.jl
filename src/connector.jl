@@ -98,9 +98,10 @@ deformation from a stored direction, and its force from the direction of the sli
 the slip turns across the stored direction, the direction of a vanishing slip is arbitrary while the spring still
 carries its pinched force, and the transverse stiffness F/|s| is negative and unbounded when the force opposes a small
 slip. The cyclic form removes all three:
-* while the spring is elastic (slip below the first point of its backbone) it is the radial spring, which is isotropic
-  there and needs no direction;
-* at the first commit past that point the spring takes the line l of its slip. From then on the Pinching4 spring acts
+* while the spring loads on the first branch of its backbone it is the radial spring, which is isotropic there and
+  needs no direction;
+* at the first commit past the first point of the backbone, or at which the spring has unloaded (Pinching4 unloads on
+  its own path from any point), the spring takes the line l of its slip. From then on the Pinching4 spring acts
   on that line, deformation δ = l·s (signed), force F(δ) l, and an elastic spring across the line, of stiffness
   |F/δ| of the state when the line was last turned (between 1% and 100% of the initial stiffness), carries the slip
   that leaves the line during an increment;
@@ -290,6 +291,7 @@ _kt(c::Connector) = clamp(abs(c.p4.Cstress) / max(abs(c.p4.Cstrain), 1.0e-12), 0
 
 function commit_connectors!(set::ConnectorSet, u::AbstractVector; track::Bool = false)
     for c in set.connectors
+        prev = c.p4.Cstrain
         _evaluate!(c, u, 0.0, set.sign_smoothing, set.sign_length, set.pair)
         commit!(c.p4)
         if set.pair && c.oriented && c.l0 == (0.0, 0.0)
@@ -301,9 +303,12 @@ function commit_connectors!(set::ConnectorSet, u::AbstractVector; track::Bool = 
             end
             continue
         end
-        # in the cyclic form the spring stays a plain radial spring while it is elastic (isotropic, no direction needed)
-        # and takes the line of its slip at the first commit past the first point of its backbone
-        if abs(c.deformation) > ((set.pair && c.l0 == (0.0, 0.0)) ? c.p4.inputs.strain1p : set.orient_tol)
+        # in the cyclic form the spring stays a plain radial spring while it loads on the first branch of its backbone
+        # (isotropic, no direction needed) and takes the line of its slip at the first commit past the first point of the
+        # backbone, or at the first commit at which it has unloaded: Pinching4 unloads on its own path from any point,
+        # so that from then on it carries a force at zero slip, which a radial spring cannot direct
+        cyc = set.pair && c.l0 == (0.0, 0.0)
+        if cyc ? (abs(c.deformation) > c.p4.inputs.strain1p || (!c.oriented && c.deformation < prev && prev > set.orient_tol)) : abs(c.deformation) > set.orient_tol
             if !c.oriented
                 c.orient = c.direction; c.line = c.direction
                 (set.pair && c.l0 == (0.0, 0.0)) && (c.orient = (_kt(c), 0.0))

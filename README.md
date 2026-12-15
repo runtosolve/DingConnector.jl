@@ -26,7 +26,8 @@ A radial spring is made for loading in one direction. Under load reversal it nee
 the sign from a stored direction makes the force jump when the slip turns across that direction; near zero slip the
 direction of the slip is arbitrary while the spring still carries its pinched force, and the transverse stiffness
 `F/|s|` of the radial law is negative when the force opposes the slip. With `cyclic = true` a spring is radial while it
-is elastic, and from its first commit past the first backbone point it acts on the line of its slip: Pinching4 along
+loads on the first branch of its backbone, and from its first commit past the first backbone point, or its first
+unloading, it acts on the line of its slip: Pinching4 along
 the line, an elastic spring across it. The line is held during an increment and turned onto the slip at each commit
 (not within `3 zero_slip` of zero slip). Monotonic slip on any path gives the radial spring, cyclic slip on a straight
 line gives the uniaxial Pinching4 response exactly, and the tangent is positive definite wherever the Pinching4

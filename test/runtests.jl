@@ -268,3 +268,24 @@ end
     end
     @test worst < 1.0e-3                    # lb; was tens of lb with a stiffness that followed the committed state
 end
+
+@testset "cyclic form: reversal below the first backbone point" begin
+    inputs = p4_inputs(PAF.Δ, PAF.F; damage = true); k0 = PAF.F[1] / PAF.Δ[1]; a = 0.6 * PAF.Δ[1]
+    c = Connector((1, 2), (3, 4), inputs); set = ConnectorSet([c]; cyclic = true); u = zeros(4)
+    # load to 60% of the first point, come back and pass zero slip off the line, twice
+    path = [[(s, 0.0) for s in range(0, a; length = 201)]; [(a * cosd(t), 0.05a * sind(t)) for t in 0.25:0.25:720]]
+    f = NTuple{2, Float64}[]
+    for (sx, sy) in path
+        u[3] = sx; u[4] = sy; r = zeros(4); connector_residual!(r, set, u); push!(f, (r[3], r[4])); commit_connectors!(set, u)
+    end
+    @test c.oriented
+    jump = maximum(hypot(f[i][1] - f[i - 1][1], f[i][2] - f[i - 1][2]) / (k0 * hypot(path[i][1] - path[i - 1][1], path[i][2] - path[i - 1][2])) for i in 2:length(path))
+    @test jump < 1.5
+    # the uniaxial response on a straight line, at an angle
+    x = reduce(vcat, [collect(range(p, q; length = 301))[2:end] for (p, q) in ((0.0, a), (a, -a), (-a, 1.5a), (1.5a, -3a), (-3a, 0.0))])
+    c2 = Connector((1, 2), (3, 4), inputs); set2 = ConnectorSet([c2]; cyclic = true); g = Float64[]
+    for s in x
+        u[3] = s * cosd(40); u[4] = s * sind(40); r = zeros(4); connector_residual!(r, set2, u); push!(g, r[3] * cosd(40) + r[4] * sind(40)); commit_connectors!(set2, u)
+    end
+    @test g ≈ drive(inputs, x) atol = 1.0e-8
+end
