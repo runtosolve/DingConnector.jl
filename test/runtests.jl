@@ -14,8 +14,7 @@ end
 const PAF = (Δ = [0.0004951, 0.0961536, 0.1651276, 0.6699982], F = [776.850, 1942.126, 1553.701, 631.717])
 const SCREW = (Δ = [0.0069335, 0.1777538, 0.2383523, 0.5770474], F = [285.482, 713.704, 570.963, 142.741])
 
-# Pinching4Model.response (v0.1.0) stops with a MethodError after its first commit, so the
-# reference here is the backbone itself and the 1D state driven step by step.
+# Reference response from the incremental state interface used by the connector.
 function drive(inputs, path; discard = false)
     s = Pinching4State(inputs)
     f = Float64[]
@@ -28,6 +27,21 @@ function drive(inputs, path; discard = false)
     return f
 end
 interp(Δ, F, x) = (xs = [0.0; Δ]; fs = [0.0; F]; i = clamp(searchsortedlast(xs, x), 1, 4); fs[i] + (fs[i + 1] - fs[i]) * (x - xs[i]) / (xs[i + 1] - xs[i]))
+
+@testset "Pinching4Model Real-array compatibility" begin
+    inputs = p4_inputs(PAF.Δ, PAF.F)
+    s = Pinching4State(inputs)
+    @test s.envlpPosStrain isa Vector{Real}
+    @test s.state3Strain isa Vector{Real}
+    F, _ = trial!(s, 0.5 * PAF.Δ[1])
+    @test F ≈ 0.5 * PAF.F[1]
+    commit!(s)
+    F, _ = trial!(s, PAF.Δ[2])
+    @test F ≈ PAF.F[2]
+    commit!(s)
+    @test s.Cstrain == PAF.Δ[2]
+    @test s.Cstress ≈ PAF.F[2]
+end
 
 @testset "Pinching4State: monotonic path, trials and cycles" begin
     for fst in (PAF, SCREW)
