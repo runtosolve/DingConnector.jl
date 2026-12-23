@@ -10,7 +10,7 @@ function p4_inputs(Δ, F; d = Float64[], damage = false)
     )
 end
 
-# the 22 ga X-HSN 24 pin and #12 sidelap screw of the Verco diaphragm models
+# a power-actuated pin through 22 ga deck and a #12 sidelap screw, as calibrated for steel deck diaphragm models
 const PAF = (Δ = [0.0004951, 0.0961536, 0.1651276, 0.6699982], F = [776.850, 1942.126, 1553.701, 631.717])
 const SCREW = (Δ = [0.0069335, 0.1777538, 0.2383523, 0.5770474], F = [285.482, 713.704, 570.963, 142.741])
 

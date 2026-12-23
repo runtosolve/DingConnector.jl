@@ -2,9 +2,10 @@
     DingConnector
 
 A fastener (screw, pin, weld) element for finite element models in Julia: the radial
-spring of Chu Ding's Abaqus user element (Ding 2015, Virginia Tech M.S. thesis; the
-`U101` element written by DingConnectorUEL.jl with `KPNT = 1`, `KORIENT = 1`), with the
-Pinching4 force-deformation law of Pinching4Model.jl.
+spring of Chu Ding's Abaqus user element (Ding 2015, Virginia Tech M.S. thesis) with the
+Pinching4 force-deformation law of Pinching4Model.jl. The Abaqus user element itself
+(Fortran, `KPNT = 1`, `KORIENT = 1`) is what DingConnectorUEL.jl writes input files for;
+this package is its native Julia counterpart.
 
 The element joins two nodes through two translational dofs each (the plane of the
 connected sheets). Its deformation is the length of the relative in-plane displacement,
